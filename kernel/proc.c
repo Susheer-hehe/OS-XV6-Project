@@ -26,6 +26,16 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+// Ctrl-L changes this system-wide flag. It starts off on every boot.
+static int proclog;
+
+void
+toggleproclog(void)
+{
+  int enabled = __atomic_xor_fetch(&proclog, 1, __ATOMIC_RELAXED);
+  printk("\nProcess logging %s\n", enabled ? "ON" : "OFF");
+}
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -124,6 +134,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->trace_mask = 0;
+  p->tickets = 10;
+  p->cpu_ticks = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -262,6 +275,11 @@ kfork(void)
   struct proc *np;
   struct proc *p = myproc();
 
+  // Read the parent weight before taking the child's lock.
+  acquire(&p->lock);
+  int tickets = p->tickets;
+  release(&p->lock);
+
   // Allocate process.
   if ((np = allocproc()) == 0) {
     return -1;
@@ -280,6 +298,8 @@ kfork(void)
 
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
+  np->trace_mask = p->trace_mask;
+  np->tickets = tickets;
 
   // increment reference counts on open file descriptors.
   for (i = 0; i < NOFILE; i++)
@@ -296,6 +316,10 @@ kfork(void)
   acquire(&wait_lock);
   np->parent = p;
   release(&wait_lock);
+
+  // The child cannot exec or exit until we make it runnable.
+  if (__atomic_load_n(&proclog, __ATOMIC_RELAXED))
+    printk("[CREATE] PID=%d PPID=%d NAME=%s\n", pid, p->pid, p->name);
 
   acquire(&np->lock);
   np->state = RUNNABLE;
@@ -352,12 +376,24 @@ kexit(int status)
   // Parent might be sleeping in wait().
   wakeup(p->parent);
 
+  int logging = __atomic_load_n(&proclog, __ATOMIC_RELAXED);
+  int ppid = 0;
+  if (logging) {
+    acquire(&p->parent->lock);
+    ppid = p->parent->pid;
+    release(&p->parent->lock);
+  }
+
   acquire(&p->lock);
 
   p->xstate = status;
   p->state = ZOMBIE;
 
   release(&wait_lock);
+
+  if (logging)
+    printk("[EXIT] PID=%d PPID=%d NAME=%s STATUS=%d\n", p->pid, ppid,
+           p->name, status);
 
   // Jump into the scheduler, never to return.
   sched();
@@ -418,6 +454,18 @@ kwait(uint64 addr)
   }
 }
 
+// xorshift32 with private state on each CPU. Scale to [0, total).
+static uint
+draw(uint *seed, uint total)
+{
+  uint x = *seed;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  *seed = x;
+  return ((uint64)x * total) >> 32;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -431,6 +479,9 @@ scheduler(void)
   struct proc *p;
   struct cpu *c = mycpu();
 
+  uint seed = (uint)r_time() ^ cpuid();
+  if (seed == 0)
+    seed = 1;
   c->proc = 0;
   for (;;) {
     // The most recent process to run may have had interrupts
@@ -441,31 +492,38 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
+    // Weighted reservoir sampling: each runnable process replaces the
+    // current winner with probability tickets / total seen so far.
+    uint total = 0;
+    struct proc *winner = 0;
+    int pid = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+        total += p->tickets;
+        if (draw(&seed, total) < p->tickets) {
+          winner = p;
+          pid = p->pid;
+        }
       }
       release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+
+    if (winner == 0) {
       asm volatile("wfi");
+      continue;
     }
+
+    // Another CPU may have run the winner or reused its slot.
+    acquire(&winner->lock);
+    if (winner->state == RUNNABLE && winner->pid == pid) {
+      winner->state = RUNNING;
+      c->proc = winner;
+      swtch(&c->context, &winner->context);
+      c->intena = 0;
+      c->proc = 0;
+    }
+    release(&winner->lock);
   }
 }
 
@@ -700,4 +758,38 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+// Copy one consistent row at a time, without holding a lock across copyout.
+int
+getprocinfo(uint64 addr, int capacity)
+{
+  struct proc *caller = myproc();
+  struct procinfo row;
+  int count = 0;
+
+  if (capacity < 1 || capacity > NPROC || addr == 0 || addr >= caller->sz ||
+      capacity * sizeof(row) > caller->sz - addr)
+    return -1;
+
+  for (struct proc *p = proc; p < &proc[NPROC] && count < capacity; p++) {
+    acquire(&p->lock);
+    if (p->state == UNUSED || p->state == USED) {
+      release(&p->lock);
+      continue;
+    }
+    memset(&row, 0, sizeof(row));
+    row.pid = p->pid;
+    row.state = p->state;
+    row.tickets = p->tickets;
+    row.cpu_ticks = p->cpu_ticks;
+    safestrcpy(row.name, p->name, sizeof(row.name));
+    release(&p->lock);
+
+    if (copyout(caller->pagetable, caller->sz, addr, (char *)&row, sizeof(row)) < 0)
+      return -1;
+    addr += sizeof(row);
+    count++;
+  }
+  return count;
 }

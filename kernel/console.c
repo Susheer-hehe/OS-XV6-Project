@@ -7,6 +7,7 @@
 //   control-u -- kill line
 //   control-d -- end of file
 //   control-p -- print process list
+//   control-l -- toggle process lifecycle logging
 //
 
 #include <stdarg.h>
@@ -149,6 +150,9 @@ consoleintr(int c)
   acquire(&cons.lock);
 
   switch (c) {
+  case C('L'):
+    toggleproclog();
+    break;
   case C('P'): // Print process list.
     procdump();
     break;

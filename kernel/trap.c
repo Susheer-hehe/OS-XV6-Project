@@ -166,6 +166,15 @@ kerneltrap()
 void
 clockintr()
 {
+  // Each CPU charges its own running process, including kernel time.
+  struct proc *p = myproc();
+  if (p) {
+    acquire(&p->lock);
+    if (p->state == RUNNING)
+      p->cpu_ticks++;
+    release(&p->lock);
+  }
+
   if (cpuid() == 0) {
     acquire(&tickslock);
     ticks++;
