@@ -75,8 +75,8 @@ cleanup:
   printf("PID\tTICKETS\tTICKS\tCPU SHARE\n");
   for (int i = 0; i < WORKERS; i++) {
     int share = (1000 * end[i] + total / 2) / total;
-    printf("%d\t%d\t%lu\t%d.%d%%\n", pid[i], tickets[i], end[i],
-           share / 10, share % 10);
+    printf("%d\t%d\t%lu\t%d.%d%%\n", pid[i], tickets[i], end[i], share / 10,
+           share % 10);
   }
   exit(0);
 }

@@ -392,8 +392,8 @@ kexit(int status)
   release(&wait_lock);
 
   if (logging)
-    printk("[EXIT] PID=%d PPID=%d NAME=%s STATUS=%d\n", p->pid, ppid,
-           p->name, status);
+    printk("[EXIT] PID=%d PPID=%d NAME=%s STATUS=%d\n", p->pid, ppid, p->name,
+           status);
 
   // Jump into the scheduler, never to return.
   sched();
@@ -786,7 +786,8 @@ getprocinfo(uint64 addr, int capacity)
     safestrcpy(row.name, p->name, sizeof(row.name));
     release(&p->lock);
 
-    if (copyout(caller->pagetable, caller->sz, addr, (char *)&row, sizeof(row)) < 0)
+    if (copyout(caller->pagetable, caller->sz, addr, (char *)&row,
+                sizeof(row)) < 0)
       return -1;
     addr += sizeof(row);
     count++;
