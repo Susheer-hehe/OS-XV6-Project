@@ -10,6 +10,10 @@ struct sleeplock;
 struct stat;
 struct superblock;
 
+void historyinit(void);
+void flushhistory(void);
+void recordevent(struct proc*, int, int, int);
+
 // bio.c
 void            binit(void);
 struct buf*     bread(uint, uint);

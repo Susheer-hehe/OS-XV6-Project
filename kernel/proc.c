@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "history.h"
 #include "defs.h"
 
 struct cpu cpus[NCPU];
@@ -11,6 +12,32 @@ struct cpu cpus[NCPU];
 struct proc proc[NPROC];
 
 struct proc *initproc;
+
+// Membership changes under the slot lock. A CPU never holds two slots.
+_Static_assert(NPROC <= 64, "ready bitmap too small");
+static uint64 runnable, dispatches, arrivals;
+
+static void
+ready(struct proc *p)
+{
+  p->state = RUNNABLE;
+  p->queued = __atomic_load_n(&dispatches, __ATOMIC_RELAXED);
+  p->arrival = __atomic_add_fetch(&arrivals, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_or(&runnable, 1ULL << (p - proc), __ATOMIC_RELEASE);
+}
+
+// RV64GC has no count-trailing-zeros instruction.
+static int
+firstslot(uint64 mask)
+{
+  int slot = 0;
+  for (int shift = 32; shift; shift >>= 1)
+    if ((mask & ((1ULL << shift) - 1)) == 0) {
+      mask >>= shift;
+      slot += shift;
+    }
+  return slot;
+}
 
 int nextpid = 1;
 struct spinlock pid_lock;
@@ -137,6 +164,7 @@ found:
   p->trace_mask = 0;
   p->tickets = 10;
   p->cpu_ticks = 0;
+  p->vbytes = p->maxwait = p->rescues = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -238,7 +266,7 @@ userinit(void)
 
   p->cwd = namei("/");
 
-  p->state = RUNNABLE;
+  ready(p);
 
   release(&p->lock);
 }
@@ -263,6 +291,9 @@ growproc(int n)
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+  acquire(&p->lock);
+  p->vbytes = sz;
+  release(&p->lock);
   return 0;
 }
 
@@ -292,6 +323,7 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  np->vbytes = np->sz;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -322,7 +354,8 @@ kfork(void)
     printk("[CREATE] PID=%d PPID=%d NAME=%s\n", pid, p->pid, p->name);
 
   acquire(&np->lock);
-  np->state = RUNNABLE;
+  recordevent(np, CREATE, p->pid, 0);
+  ready(np);
   release(&np->lock);
 
   return pid;
@@ -377,15 +410,13 @@ kexit(int status)
   wakeup(p->parent);
 
   int logging = __atomic_load_n(&proclog, __ATOMIC_RELAXED);
-  int ppid = 0;
-  if (logging) {
-    acquire(&p->parent->lock);
-    ppid = p->parent->pid;
-    release(&p->parent->lock);
-  }
+  acquire(&p->parent->lock);
+  int ppid = p->parent->pid;
+  release(&p->parent->lock);
 
   acquire(&p->lock);
 
+  recordevent(p, EXIT, ppid, status);
   p->xstate = status;
   p->state = ZOMBIE;
 
@@ -492,31 +523,54 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    // Weighted reservoir sampling: each runnable process replaces the
-    // current winner with probability tickets / total seen so far.
+    uint64 mask = __atomic_load_n(&runnable, __ATOMIC_ACQUIRE);
+    uint64 now = __atomic_load_n(&dispatches, __ATOMIC_RELAXED);
+    uint64 chosen = 0;
+    int urgent = 0;
     uint total = 0;
     struct proc *winner = 0;
-    int pid = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
+    while (mask) {
+      p = &proc[firstslot(mask)];
+      mask &= mask - 1;
       acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        total += p->tickets;
-        if (draw(&seed, total) < p->tickets) {
-          winner = p;
-          pid = p->pid;
+      if (p->state == RUNNABLE && p->queued <= now) {
+        uint64 age = now - p->queued;
+        // Oldest overdue arrival takes precedence over every lottery weight.
+        if (age >= WAIT_LIMIT) {
+          if (!urgent || p->arrival < chosen) {
+            urgent = 1;
+            winner = p;
+            chosen = p->arrival;
+          }
+        } else if (!urgent) {
+          // Gradual bonus after eight missed turns. At most 4x base.
+          uint weight = p->tickets * (1 + age / 8);
+          total += weight;
+          if (!winner || draw(&seed, total) < weight) {
+            winner = p;
+            chosen = p->arrival;
+          }
         }
       }
       release(&p->lock);
     }
 
-    if (winner == 0) {
-      asm volatile("wfi");
+    if (!winner) {
+      if (!__atomic_load_n(&runnable, __ATOMIC_ACQUIRE))
+        asm volatile("wfi");
       continue;
     }
 
-    // Another CPU may have run the winner or reused its slot.
+    // Reject stale selections even if the same PID has yielded again.
     acquire(&winner->lock);
-    if (winner->state == RUNNABLE && winner->pid == pid) {
+    if (winner->state == RUNNABLE && winner->arrival == chosen) {
+      __atomic_fetch_and(&runnable, ~(1ULL << (winner - proc)), __ATOMIC_RELEASE);
+      uint64 waited = __atomic_fetch_add(&dispatches, 1, __ATOMIC_RELAXED)
+                      - winner->queued;
+      if (waited > winner->maxwait)
+        winner->maxwait = waited;
+      if (urgent)
+        winner->rescues++;
       winner->state = RUNNING;
       c->proc = winner;
       swtch(&c->context, &winner->context);
@@ -560,7 +614,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
-  p->state = RUNNABLE;
+  ready(p);
   sched();
   release(&p->lock);
 }
@@ -584,6 +638,7 @@ forkret(void)
     // regular process (e.g., because it calls sleep), and thus cannot
     // be run from main().
     fsinit(ROOTDEV);
+    historyinit();
 
     // We can invoke kexec() now that file system is initialized.
     // Put the return value (argc) of kexec into a0.
@@ -645,7 +700,7 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
-        p->state = RUNNABLE;
+        ready(p);
       }
     }
     release(&p->lock);
@@ -669,7 +724,7 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
-        p->state = RUNNABLE;
+        ready(p);
       }
       release(&p->lock);
       return 0;
@@ -783,6 +838,9 @@ getprocinfo(uint64 addr, int capacity)
     row.state = p->state;
     row.tickets = p->tickets;
     row.cpu_ticks = p->cpu_ticks;
+    row.vbytes = p->vbytes;
+    row.maxwait = p->maxwait;
+    row.rescues = p->rescues;
     safestrcpy(row.name, p->name, sizeof(row.name));
     release(&p->lock);
 

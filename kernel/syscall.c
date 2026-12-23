@@ -104,6 +104,7 @@ extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_trace(void);
+extern uint64 sys_history(void);
 extern uint64 sys_getprocinfo(void);
 extern uint64 sys_settickets(void);
 
@@ -134,6 +135,7 @@ static uint64 (*syscalls[])(void) = {
   [SYS_close]   = sys_close,
   [SYS_sync]    = sys_sync,
   [SYS_trace]   = sys_trace,
+  [SYS_history] = sys_history,
   [SYS_getprocinfo] = sys_getprocinfo,
   [SYS_settickets] = sys_settickets,
   // clang-format on
@@ -163,6 +165,7 @@ static const char *sysnames[] = {
   [SYS_close] = "close",
   [SYS_sync] = "sync",
   [SYS_trace] = "trace",
+  [SYS_history] = "history",
   [SYS_getprocinfo] = "getprocinfo",
   [SYS_settickets] = "settickets",
 };

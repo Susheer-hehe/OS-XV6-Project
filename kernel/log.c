@@ -246,6 +246,7 @@ log_write(struct buf *b)
 uint64
 sys_sync(void)
 {
+  flushhistory();
   acquire(&log.lock);
   if (log.committing || log.outstanding > 0) {
     int n = log.ncommit + 1;

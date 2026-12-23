@@ -44,5 +44,6 @@ entry("pause");
 entry("uptime");
 entry("sync");
 entry("trace");
+entry("history");
 entry("getprocinfo");
 entry("settickets");

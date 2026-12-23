@@ -12,6 +12,7 @@ OBJS = \
   $K/string.o \
   $K/main.o \
   $K/vm.o \
+  $K/history.o \
   $K/proc.o \
   $K/swtch.o \
   $K/trampoline.o \
@@ -146,6 +147,8 @@ UPROGS=\
 	$U/_usertests\
 	$U/_grind\
 	$U/_trace\
+	$U/_top\
+	$U/_history\
 	$U/_ps\
 	$U/_lotterytest\
 	$U/_wc\
@@ -184,7 +187,7 @@ QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 qemu: check-qemu-version $K/kernel fs.img
-	$(QEMU) $(QEMUOPTS)
+	python3 archive.py $(QEMU) $(QEMUOPTS)
 
 .gdbinit: .gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@

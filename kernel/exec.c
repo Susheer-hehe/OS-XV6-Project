@@ -4,6 +4,7 @@
 #include "riscv.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "history.h"
 #include "defs.h"
 #include "elf.h"
 
@@ -128,7 +129,9 @@ kexec(char *path, char **argv)
     if (*s == '/')
       last = s + 1;
   acquire(&p->lock);
+  p->vbytes = sz;
   safestrcpy(p->name, last, sizeof(p->name));
+  recordevent(p, EXEC, 0, 0);
   release(&p->lock);
 
   // Commit to the user image.
