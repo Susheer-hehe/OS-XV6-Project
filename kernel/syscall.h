@@ -24,3 +24,4 @@
 #define SYS_trace       23
 #define SYS_getprocinfo 24
 #define SYS_settickets  25
+#define SYS_history     26

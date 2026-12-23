@@ -5,7 +5,7 @@ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Public fields only. No kernel pointers.
 struct procinfo {
-  uint64 cpu_ticks;
+  uint64 cpu_ticks, vbytes, maxwait, rescues;
   int pid;
   int tickets;
   enum procstate state;

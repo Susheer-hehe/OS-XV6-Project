@@ -59,7 +59,11 @@ sys_sbrk(void)
       return -1;
     if (addr + n > TRAPFRAME)
       return -1;
-    myproc()->sz += n;
+    struct proc *p = myproc();
+    acquire(&p->lock);
+    p->sz += n;
+    p->vbytes = p->sz;
+    release(&p->lock);
   }
   return addr;
 }

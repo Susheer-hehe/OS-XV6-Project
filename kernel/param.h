@@ -1,3 +1,5 @@
+#define WAIT_LIMIT 32
+#define HISTORY_BLOCKS 256
 #define NPROC       64                // maximum number of processes
 #define MAXTICKETS  1000000           // per process, total fits in uint
 #define NCPU        8                 // maximum number of CPUs

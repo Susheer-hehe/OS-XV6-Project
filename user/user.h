@@ -26,6 +26,8 @@ char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
 int sync(void);
+struct event;
+int history(struct event *, unsigned long);
 int trace(int);
 int getprocinfo(struct procinfo *, int);
 int settickets(int);
